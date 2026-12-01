@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# tmux-resurrect post-save-layout hook: rewrite each pane's saved command to resume
+# the exact claude/codex conversation running in it. Panes nest a shell, so the
+# command resurrect records on its own is just /bin/zsh.
+file=$1
+
+descendants() { local p; for p in $(pgrep -P "$1"); do echo "$p"; descendants "$p"; done; }
+
+resume_cmd() {
+	local pid r
+	for pid in $(descendants "$(tmux display -p -t "$1" '#{pane_pid}')"); do
+		if [ -f ~/.claude/sessions/$pid.json ]; then
+			echo "claude --resume $(jq -r .sessionId ~/.claude/sessions/$pid.json)"
+			return
+		fi
+		[[ $(ps -o comm= -p "$pid") == *codex* ]] || continue
+		# codex's app-server holds the parent and sub-agent rollouts open; resume the parent
+		for r in $(lsof -p "$pid" -Fn 2>/dev/null | sed -n 's|^n\(.*/rollout-.*\.jsonl\)$|\1|p'); do
+			head -1 "$r" | grep -q '"thread_source":"subagent"' && continue
+			r=${r%.jsonl}
+			echo "codex resume ${r: -36}"
+			return
+		done
+	done
+}
+
+tmp=$(mktemp)
+while IFS= read -r line; do
+	if [[ $line == pane$'\t'* ]]; then
+		IFS=$'\x1f' read -r -a f <<<"${line//$'\t'/$'\x1f'}"
+		cmd=$(resume_cmd "${f[1]}:${f[2]}.${f[5]}")
+		[ -n "$cmd" ] && f[10]=":$cmd" && line=$(IFS=$'\x1f'; s="${f[*]}"; echo "${s//$'\x1f'/$'\t'}")
+	fi
+	printf '%s\n' "$line"
+done <"$file" >"$tmp" && mv "$tmp" "$file"
